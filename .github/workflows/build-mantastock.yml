@@ -1,0 +1,166 @@
+name: Build & Publish MantaStock
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 2.0.0)"
+        required: true
+        default: "2.0.0"
+        type: string
+      ref:
+        description: "Branch or tag of HitoChen/manta-stock-kronos to build"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - label: macOS-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - label: Windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout MantaStock source
+        uses: actions/checkout@v4
+        with:
+          repository: HitoChen/manta-stock-kronos
+          ref: ${{ inputs.ref || 'main' }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend build & Rust tests
+        run: |
+          npm run build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Run macOS Swift selection tests
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: swiftc -swift-version 5 src-tauri/Selection.swift src-tauri/SelectionTests.swift -o /tmp/selection-tests && /tmp/selection-tests
+
+      - name: Build Tauri release bundle
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect release assets (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          DMG=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            cp "$DMG" "release-assets/MantaStock-Apple-Silicon.dmg"
+          else
+            cp "$DMG" "release-assets/MantaStock-Intel.dmg"
+          fi
+
+      - name: Collect release assets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $exe = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $exe.FullName "release-assets/MantaStock-Windows-x64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mantastock-${{ matrix.label }}
+          path: desktop/release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to mantastock-downloads
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate latest.json and SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          VERSION="${VERSION#v}"
+          cat > latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "tag": "mantastock-v${VERSION}",
+            "publishedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "assets": {
+              "appleSilicon": "MantaStock-Apple-Silicon.dmg",
+              "intel": "MantaStock-Intel.dmg",
+              "windows": "MantaStock-Windows-x64.exe"
+            }
+          }
+          EOF
+          sha256sum MantaStock-* latest.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish versioned archive release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mantastock-v${{ inputs.version }}
+          name: MantaStock v${{ inputs.version }}
+          draft: false
+          prerelease: false
+          make_latest: false
+          files: release-artifacts/*
+
+      - name: Update floating mantastock-downloads release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mantastock-downloads
+          name: MantaStock Latest Downloads
+          draft: false
+          prerelease: false
+          make_latest: false
+          files: release-artifacts/*
